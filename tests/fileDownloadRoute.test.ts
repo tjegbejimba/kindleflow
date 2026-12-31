@@ -3,26 +3,28 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createAuthHelpers } from "../server/auth.js";
 import { AuthStore } from "../server/authStore.js";
 import { registerFileDownloadRoute } from "../server/fileDownloadRoute.js";
+import { createOwnerAuth, ownerSessionCookie } from "./support/ownerSession.js";
 
 let dataDir: string;
 let app: FastifyInstance;
 let store: AuthStore;
 let userId: string;
-
-const userHeaders = { "x-auth-request-email": "owner@example.com", "x-auth-request-proxy-secret": "test-proxy-secret" };
-const otherHeaders = { ...userHeaders, "x-auth-request-email": "other@example.com" };
+let userHeaders: { cookie: string };
+let otherHeaders: { authorization: string };
 
 beforeEach(async () => {
   dataDir = await mkdtemp(path.join(os.tmpdir(), "kindleflow-download-"));
   store = new AuthStore(path.join(dataDir, "kindleflow.sqlite"));
-  userId = store.getOrCreateUserByEmail(userHeaders["x-auth-request-email"]).id;
+  userId = store.getOrCreateUserByEmail("owner@example.com").id;
+  userHeaders = { cookie: ownerSessionCookie(store, "owner@example.com") };
+  const otherUser = store.getOrCreateUserByEmail("other@example.com");
+  otherHeaders = { authorization: `Bearer ${store.createApiToken(otherUser.id, "other").token}` };
   await writeFile(path.join(dataDir, "article.epub"), "synthetic EPUB");
   store.addLibraryItem(userId, { type: "article", title: "Article", filename: "article.epub", mimeType: "application/epub+zip" });
   app = Fastify();
-  await registerFileDownloadRoute(app, dataDir, store, createAuthHelpers(store, { trustedProxySecret: "test-proxy-secret" }));
+  await registerFileDownloadRoute(app, dataDir, store, createOwnerAuth(store));
   await app.ready();
 });
 

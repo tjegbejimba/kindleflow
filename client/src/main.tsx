@@ -20,7 +20,7 @@ import "./styles.css";
 interface AppConfig {
   emailDeliveryEnabled: boolean;
   authRequired: boolean;
-  authMode: "header-trust";
+  authMode: "plex";
   authDevBypassActive: boolean;
   kindleApprovedSender?: string;
   kindleSettingsUrl: string;
@@ -397,12 +397,21 @@ function App() {
       // oxlint-disable-next-line react-doctor/no-chain-state-updates
       setStatus("");
       // oxlint-disable-next-line react-doctor/no-chain-state-updates
-      setError("Sign in to KindleFlow through your SSO proxy, then click the extension button again to import this article.");
+      setError("Sign in to KindleFlow with Plex, then click the extension button again to import this article.");
       return;
     }
 
     void importExtensionArticle(pendingExtensionImport);
   }, [authLoaded, pendingExtensionImport, user]);
+
+  async function signOut() {
+    try {
+      await apiPost("/api/auth/logout", {});
+      window.location.assign("/login");
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
 
   function applyUser(nextUser: UserProfile | null) {
     setUser(nextUser);
@@ -845,10 +854,10 @@ function App() {
       {!user ? (
         <section className="card">
           <h2>Not signed in</h2>
-          <p className="muted">
-              KindleFlow relies on its upstream reverse proxy (Tinyauth/Pocket-ID) to authenticate you. Make sure
-              you reached this app through that proxy.
-          </p>
+          <p className="muted">Sign in with the Plex account that owns this server.</p>
+          <a className="button" href="/login">
+            Sign in with Plex
+          </a>
           {config?.authDevBypassActive ? (
             <p className="muted">
               Dev bypass is enabled but the server has not yet treated you as the dev user. Refresh the page;
@@ -869,6 +878,11 @@ function App() {
               <h2>{user.displayName ?? user.email}</h2>
               {user.displayName ? <p className="muted">{user.email}</p> : null}
             </div>
+            {config?.authDevBypassActive ? null : (
+              <button type="button" className="secondary" onClick={signOut}>
+                Sign out
+              </button>
+            )}
           </section>
 
           <section className="card extension-callout">

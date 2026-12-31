@@ -4,17 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { registerApiTokenRoutes } from "../server/apiTokenRoutes.js";
-import { createAuthHelpers } from "../server/auth.js";
 import { AuthStore } from "../server/authStore.js";
+import { createOwnerAuth, ownerSessionCookie } from "./support/ownerSession.js";
 
-const EMAIL_HEADER = "x-auth-request-email";
 
 let tempDir: string;
 let store: AuthStore;
 let app: FastifyInstance;
 
+let sessionCookie = "";
+
 async function seedUser(email: string): Promise<{ userId: string }> {
   const user = store.getOrCreateUserByEmail(email);
+  sessionCookie = ownerSessionCookie(store, email);
   return { userId: user.id };
 }
 
@@ -22,7 +24,7 @@ beforeEach(async () => {
   tempDir = await mkdtemp(path.join(os.tmpdir(), "kindleflow-tokens-"));
   store = new AuthStore(path.join(tempDir, "db.sqlite"));
   app = Fastify();
-  const auth = createAuthHelpers(store);
+  const auth = createOwnerAuth(store);
   registerApiTokenRoutes(app, store, auth);
 
   // A test-only echo endpoint for the bearer-auth path.
@@ -37,9 +39,9 @@ afterEach(async () => {
 });
 
 describe("API token routes", () => {
-  it("mints, lists, and revokes tokens for the header-authenticated user", async () => {
+  it("mints, lists, and revokes tokens for the signed-in session user", async () => {
     const { userId } = await seedUser("tj@example.com");
-    const headers = { [EMAIL_HEADER]: "tj@example.com", "content-type": "application/json" };
+    const headers = { cookie: sessionCookie, "content-type": "application/json" };
 
     const create = await app.inject({
       method: "POST",
@@ -52,7 +54,7 @@ describe("API token routes", () => {
     expect(created.name).toBe("Laptop CLI");
     expect(created.token).toMatch(/^kf_pat_/);
 
-    const list = await app.inject({ method: "GET", url: "/api/tokens", headers: { [EMAIL_HEADER]: "tj@example.com" } });
+    const list = await app.inject({ method: "GET", url: "/api/tokens", headers: { cookie: sessionCookie } });
     expect(list.statusCode).toBe(200);
     expect(list.json().tokens).toHaveLength(1);
     expect(list.json().tokens[0]).not.toHaveProperty("token");
@@ -60,18 +62,18 @@ describe("API token routes", () => {
     const revoke = await app.inject({
       method: "DELETE",
       url: `/api/tokens/${created.id}`,
-      headers: { [EMAIL_HEADER]: "tj@example.com" }
+      headers: { cookie: sessionCookie }
     });
     expect(revoke.statusCode).toBe(200);
     expect(
-      (await app.inject({ method: "GET", url: "/api/tokens", headers: { [EMAIL_HEADER]: "tj@example.com" } })).json()
+      (await app.inject({ method: "GET", url: "/api/tokens", headers: { cookie: sessionCookie } })).json()
         .tokens
     ).toHaveLength(0);
 
     const revokeAgain = await app.inject({
       method: "DELETE",
       url: `/api/tokens/${created.id}`,
-      headers: { [EMAIL_HEADER]: "tj@example.com" }
+      headers: { cookie: sessionCookie }
     });
     expect(revokeAgain.statusCode).toBe(404);
     // Sanity: userId is the same person across calls.
@@ -83,7 +85,7 @@ describe("API token routes", () => {
     const noName = await app.inject({
       method: "POST",
       url: "/api/tokens",
-      headers: { [EMAIL_HEADER]: "tj@example.com", "content-type": "application/json" },
+      headers: { cookie: sessionCookie, "content-type": "application/json" },
       payload: {}
     });
     expect(noName.statusCode).toBe(400);
@@ -91,20 +93,20 @@ describe("API token routes", () => {
     const blank = await app.inject({
       method: "POST",
       url: "/api/tokens",
-      headers: { [EMAIL_HEADER]: "tj@example.com", "content-type": "application/json" },
+      headers: { cookie: sessionCookie, "content-type": "application/json" },
       payload: { name: "   " }
     });
     expect(blank.statusCode).toBe(400);
   });
 
-  it("requires browser (header) auth and rejects bearer tokens (carve-out)", async () => {
+  it("requires browser (session) auth and rejects bearer tokens (carve-out)", async () => {
     const { userId } = await seedUser("tj@example.com");
 
     // Mint a PAT through the header-auth flow.
     const create = await app.inject({
       method: "POST",
       url: "/api/tokens",
-      headers: { [EMAIL_HEADER]: "tj@example.com", "content-type": "application/json" },
+      headers: { cookie: sessionCookie, "content-type": "application/json" },
       payload: { name: "Laptop CLI" }
     });
     const pat = create.json().token.token as string;
@@ -151,7 +153,7 @@ describe("API token routes", () => {
     const create = await app.inject({
       method: "POST",
       url: "/api/tokens",
-      headers: { [EMAIL_HEADER]: "tj@example.com", "content-type": "application/json" },
+      headers: { cookie: sessionCookie, "content-type": "application/json" },
       payload: { name: "Temp" }
     });
     const tokenId = create.json().token.id as string;
@@ -167,7 +169,7 @@ describe("API token routes", () => {
     await app.inject({
       method: "DELETE",
       url: `/api/tokens/${tokenId}`,
-      headers: { [EMAIL_HEADER]: "tj@example.com" }
+      headers: { cookie: sessionCookie }
     });
 
     const after = await app.inject({
@@ -187,7 +189,7 @@ describe("API token routes", () => {
     expect(after.statusCode).toBe(401);
   });
 
-  it("prefers a valid bearer over a missing header, and a valid header is enough on its own", async () => {
+  it("prefers a valid bearer over a missing session, and a valid session is enough on its own", async () => {
     const { userId } = await seedUser("tj@example.com");
     const pat = store.createApiToken(userId, "cli").token;
 
@@ -202,7 +204,7 @@ describe("API token routes", () => {
     const headerRes = await app.inject({
       method: "GET",
       url: "/test/me",
-      headers: { [EMAIL_HEADER]: "tj@example.com" }
+      headers: { cookie: sessionCookie }
     });
     expect(headerRes.statusCode).toBe(200);
     expect(headerRes.json().id).toBe(userId);

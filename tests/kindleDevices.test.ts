@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createAuthHelpers } from "../server/auth.js";
+import { createOwnerAuth, ownerSessionCookie } from "./support/ownerSession.js";
 import { AuthStore } from "../server/authStore.js";
 import { registerKindleDeviceRoutes } from "../server/kindleDeviceRoutes.js";
 
@@ -302,11 +302,12 @@ describe("listRecentLibraryItemsWithDelivery batch status", () => {
 
 describe("kindle device routes", () => {
   let app: FastifyInstance;
-  const headers = { "x-auth-request-email": "tj@example.com" };
+  let headers: { cookie: string };
 
   beforeEach(async () => {
+    headers = { cookie: ownerSessionCookie(store, "tj@example.com") };
     app = Fastify();
-    registerKindleDeviceRoutes(app, store, createAuthHelpers(store));
+    registerKindleDeviceRoutes(app, store, createOwnerAuth(store));
     await app.ready();
   });
 

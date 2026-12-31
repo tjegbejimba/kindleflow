@@ -155,6 +155,18 @@ export const MAX_KINDLE_DEVICE_NAME_LENGTH = 60;
 
 export const API_TOKEN_PREFIX = "kf_pat_";
 
+export type PlexOwnerLinkVia = "plex-account-id" | "plex-email" | "owner-email" | "created";
+
+export type PlexOwnerLinkResult =
+  | { ok: true; userId: string; linkedVia: PlexOwnerLinkVia }
+  | { ok: false; reason: "no-link-target" };
+
+export interface PendingPlexLogin {
+  pinId: number;
+  pinCode: string;
+  expiresAt: number;
+}
+
 export class AuthStore {
   private readonly db: DatabaseSync;
 
@@ -200,22 +212,157 @@ export class AuthStore {
     return user;
   }
 
-  updateTrustedDisplayName(userId: string, displayNameInput: string | null | undefined): UserProfile {
-    const displayName = normalizeDisplayName(displayNameInput);
+  /**
+   * Resolves the local account for the verified Plex server owner, binding the
+   * Plex account ID on first sign-in. Never creates an account while other
+   * users exist, so the owner's existing library is never orphaned.
+   */
+  linkPlexOwnerAccount(input: {
+    plexAccountId: number;
+    plexEmail: string;
+    fallbackEmail?: string;
+    displayName?: string | null;
+  }): PlexOwnerLinkResult {
+    let result = { ok: false, reason: "no-link-target" } as PlexOwnerLinkResult;
+    this.transaction(() => {
+      const bound = this.findUserIdByPlexAccountId(input.plexAccountId);
+      if (bound) {
+        result = { ok: true, userId: bound, linkedVia: "plex-account-id" };
+        return;
+      }
+
+      const candidates: [string | undefined, PlexOwnerLinkVia][] = [
+        [input.plexEmail, "plex-email"],
+        [input.fallbackEmail, "owner-email"]
+      ];
+      for (const [candidateEmail, linkedVia] of candidates) {
+        const email = normalizeLookupEmail(candidateEmail);
+        if (!email) continue;
+        const row = this.db.prepare("SELECT id, plex_account_id AS plexAccountId FROM users WHERE email = ?").get(email) as
+          | { id: string; plexAccountId: number | null }
+          | undefined;
+        if (row && row.plexAccountId === null) {
+          this.db
+            .prepare("UPDATE users SET plex_account_id = ?, updated_at = datetime('now') WHERE id = ? AND plex_account_id IS NULL")
+            .run(input.plexAccountId, row.id);
+          result = { ok: true, userId: row.id, linkedVia };
+          return;
+        }
+      }
+
+      const { count } = this.db.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
+      const email = normalizeLookupEmail(input.plexEmail);
+      if (count === 0 && email) {
+        const id = randomUUID();
+        this.db
+          .prepare(
+            `INSERT INTO users (id, email, verified_at, auto_send_to_kindle, plex_account_id, created_at)
+             VALUES (?, ?, datetime('now'), 1, ?, datetime('now'))`
+          )
+          .run(id, email, input.plexAccountId);
+        result = { ok: true, userId: id, linkedVia: "created" };
+      }
+    });
+
+    if (!result.ok) return result;
+    const displayName = normalizeDisplayName(input.displayName);
     if (displayName) {
       this.db
         .prepare(
           `UPDATE users SET display_name = ?, updated_at = datetime('now')
-           WHERE id = ? AND COALESCE(display_name, '') != ?`
+           WHERE id = ? AND (display_name IS NULL OR display_name = '')`
         )
-        .run(displayName, userId, displayName);
+        .run(displayName, result.userId);
     }
+    return result;
+  }
 
-    const user = this.getUserById(userId);
-    if (!user) {
-      throw new Error("User not found.");
-    }
-    return user;
+  getPlexAccountId(userId: string): number | null {
+    const row = this.db.prepare("SELECT plex_account_id AS plexAccountId FROM users WHERE id = ?").get(userId) as
+      | { plexAccountId: number | null }
+      | undefined;
+    return row?.plexAccountId ?? null;
+  }
+
+  createSession(userId: string, ttlMs: number): string {
+    const now = Date.now();
+    const token = randomToken();
+    this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+    this.db
+      .prepare("INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, datetime('now'))")
+      .run(randomUUID(), userId, hashToken(token), now + ttlMs);
+    return token;
+  }
+
+  /**
+   * Returns the session's user only while it is still bound to the configured
+   * Plex owner, so changing or removing the owner revokes existing sessions.
+   */
+  getUserBySession(token: string | undefined, ownerPlexAccountId: number | undefined): UserProfile | null {
+    if (!token || ownerPlexAccountId === undefined) return null;
+    const row = this.db
+      .prepare(
+        `SELECT users.id, users.email, users.display_name AS displayName, users.verified_at AS verifiedAt,
+                users.kindle_email AS kindleEmail, users.auto_send_to_kindle AS autoSendToKindle,
+                users.subscription_retention_days AS subscriptionRetentionDays
+         FROM sessions
+         JOIN users ON users.id = sessions.user_id
+         WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND users.plex_account_id = ?`
+      )
+      .get(hashToken(token), Date.now(), ownerPlexAccountId) as
+      | {
+          id: string;
+          email: string;
+          displayName?: string;
+          verifiedAt?: string;
+          kindleEmail?: string;
+          autoSendToKindle: number;
+          subscriptionRetentionDays: number;
+        }
+      | undefined;
+    return row ? toUserProfile(row) : null;
+  }
+
+  refreshSession(token: string, ttlMs: number): void {
+    const now = Date.now();
+    this.db
+      .prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ? AND expires_at > ?")
+      .run(now + ttlMs, hashToken(token), now);
+  }
+
+  destroySession(token: string | undefined): void {
+    if (!token) return;
+    this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+  }
+
+  createPlexLogin(pin: { id: number; code: string }, ttlMs: number): string {
+    const now = Date.now();
+    const state = randomToken();
+    this.db.prepare("DELETE FROM plex_logins WHERE expires_at <= ?").run(now);
+    this.db
+      .prepare("INSERT INTO plex_logins (state_hash, pin_id, pin_code, expires_at, created_at) VALUES (?, ?, ?, ?, datetime('now'))")
+      .run(hashToken(state), pin.id, pin.code, now + ttlMs);
+    return state;
+  }
+
+  getPlexLogin(state: string | undefined): PendingPlexLogin | null {
+    if (!state) return null;
+    const row = this.db
+      .prepare("SELECT pin_id AS pinId, pin_code AS pinCode, expires_at AS expiresAt FROM plex_logins WHERE state_hash = ? AND expires_at > ?")
+      .get(hashToken(state), Date.now()) as PendingPlexLogin | undefined;
+    return row ?? null;
+  }
+
+  deletePlexLogin(state: string | undefined): void {
+    if (!state) return;
+    this.db.prepare("DELETE FROM plex_logins WHERE state_hash = ?").run(hashToken(state));
+  }
+
+  private findUserIdByPlexAccountId(plexAccountId: number): string | null {
+    const row = this.db.prepare("SELECT id FROM users WHERE plex_account_id = ?").get(plexAccountId) as
+      | { id: string }
+      | undefined;
+    return row?.id ?? null;
   }
 
   private findUserProfileByEmail(email: string): UserProfile | null {
@@ -979,24 +1126,6 @@ export class AuthStore {
         updated_at TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS magic_tokens (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        token_hash TEXT NOT NULL UNIQUE,
-        expires_at INTEGER NOT NULL,
-        used_at TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS login_codes (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        code_hash TEXT NOT NULL,
-        expires_at INTEGER NOT NULL,
-        used_at TEXT,
-        created_at TEXT NOT NULL
-      );
-
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1080,6 +1209,14 @@ export class AuthStore {
         UNIQUE(user_id, email)
       );
 
+      CREATE TABLE IF NOT EXISTS plex_logins (
+        state_hash TEXT PRIMARY KEY,
+        pin_id INTEGER NOT NULL,
+        pin_code TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS api_tokens (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1093,6 +1230,17 @@ export class AuthStore {
     this.addColumnIfMissing("users", "subscription_retention_days", "INTEGER NOT NULL DEFAULT 30");
     this.addColumnIfMissing("users", "opds_token", "TEXT");
     this.addColumnIfMissing("users", "display_name", "TEXT");
+    if (this.addColumnIfMissing("users", "plex_account_id", "INTEGER")) {
+      // First boot with native Plex sign-in: retire any cookie sessions left over
+      // from the pre-header-trust email-code era so only Plex-issued sessions exist.
+      this.db.exec("DELETE FROM sessions");
+    }
+    this.db.exec("DROP TABLE IF EXISTS magic_tokens");
+    this.db.exec("DROP TABLE IF EXISTS login_codes");
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_plex_account_id ON users(plex_account_id) WHERE plex_account_id IS NOT NULL"
+    );
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)");
     this.addColumnIfMissing("kindle_deliveries", "batch_id", "TEXT");
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_kindle_devices_primary ON kindle_devices(user_id) WHERE is_primary = 1"
@@ -1220,11 +1368,13 @@ export class AuthStore {
     }
   }
 
-  private addColumnIfMissing(table: string, column: string, definition: string): void {
+  private addColumnIfMissing(table: string, column: string, definition: string): boolean {
     const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[];
-    if (!columns.some((existing) => existing.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    if (columns.some((existing) => existing.name === column)) {
+      return false;
     }
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    return true;
   }
 
   private getKindleDelivery(deliveryId: string): KindleDelivery | null {
@@ -1310,6 +1460,15 @@ function normalizeEmail(email: string): string {
     throw new Error("Please enter a valid email address.");
   }
   return normalized;
+}
+
+function normalizeLookupEmail(email: string | undefined): string | null {
+  if (!email) return null;
+  try {
+    return normalizeEmail(email);
+  } catch {
+    return null;
+  }
 }
 
 function normalizeDisplayName(value: string | null | undefined): string | null {

@@ -11,7 +11,7 @@ Self-hosted article-to-Kindle app for personal use. Paste a public article URL o
 - EPUB generation into a persistent data directory
 - Generated local PNG covers embedded in each EPUB for nicer Kindle library thumbnails
 - **Upload local PDF and EPUB files** — send downloaded documents to Kindle or save to library
-- Header-trust authentication: pluggable behind any reverse proxy (Tinyauth, Caddy `forward_auth`, Cloudflare Access)
+- Native Plex sign-in restricted to the Plex server owner, with cookie sessions
 - Per-user Kindle email settings and automatic EPUB delivery
 - Multiple Kindles per account: choose which ones receive automatic sends and pick targets for manual sends
 - Kindle delivery history with SMTP response logging, test sends, latest-EPUB sends, and failed-send retry
@@ -125,12 +125,12 @@ entry per Kindle (`delivery` is still the first one, for older clients).
 
 Personal tokens (`kf_pat_…`) get full account access on every endpoint
 **except** `/api/tokens*`, which stays browser-only — you always have to come
-back to the web UI (through your SSO proxy) to mint or revoke tokens. Revoke
+back to the signed-in web UI to mint or revoke tokens. Revoke
 a token from the web UI to immediately invalidate any CLI / MCP client using it.
 
 ## Web app usage
 
-Open the KindleFlow web app and sign in through your configured reverse proxy (Tinyauth, `pwa-auth-bridge`, Caddy `forward_auth`, etc.).
+Open the KindleFlow web app and choose **Sign in with Plex**. Only the Plex server owner is admitted.
 
 ### Sending article URLs
 
@@ -231,7 +231,11 @@ Environment variables:
 | `APP_BASE_URL` | Yes | Public/local URL used in OPDS URLs and app links, for example `http://100.104.13.117:3060`. |
 | `AUTH_DEV_BYPASS` | No | When `true` and `NODE_ENV` is `development` or `test`, every unauthenticated request is treated as `AUTH_DEV_EMAIL`. Refuses to start in production. |
 | `AUTH_DEV_EMAIL` | No | Email used by the dev bypass; defaults to `dev@kindleflow.local`. |
-| `AUTH_TRUSTED_PROXY_SECRET` | No | When set, the app requires a matching `X-Auth-Request-Proxy-Secret` header on every header-auth request (defense-in-depth). |
+| `PLEX_OWNER_ACCOUNT_ID` | Yes | Numeric plex.tv account ID of the server owner. Only this account can sign in. Unset means browser sign-in is disabled (503); a malformed value refuses to start. |
+| `PLEX_OWNER_EMAIL` | No | Existing KindleFlow user email to link the owner to on first sign-in when the verified Plex email doesn't match a user. |
+| `PLEX_CLIENT_IDENTIFIER` | No | Stable plex.tv client identifier; defaults to one derived from `APP_BASE_URL`. |
+| `COOKIE_SECURE` | No | Adds `Secure` to session cookies; defaults to `true` when `APP_BASE_URL` is https. |
+| `SESSION_TTL_DAYS` | No | Sliding browser session lifetime in days; defaults to `180`. |
 | `SUBSTACK_COOKIE` | No | Substack `Cookie` header value, without the `Cookie:` prefix, used when fetching paid Substack posts. |
 | `SUBSTACK_COOKIE_HOSTS` | No | Comma-separated custom Substack hostnames that may receive `SUBSTACK_COOKIE`; `substack.com` and `*.substack.com` are included automatically. |
 | `DATA_DIR` | No | Directory for generated EPUB files; defaults to `data`. |
@@ -247,23 +251,15 @@ If `SMTP_HOST` or `SMTP_FROM` are missing, KindleFlow cannot deliver files to Ki
 
 ## Authentication
 
-KindleFlow uses **header-trust authentication** — it has no login screen and no email-code flow. The app expects to sit behind a trusted reverse proxy (Tinyauth + Pocket-ID, `pwa-auth-bridge`, Caddy `forward_auth`, Cloudflare Access, etc.) that injects identity headers on every authenticated request:
+KindleFlow signs browsers in with Plex. `/login` creates a plex.tv PIN and opens Plex's sign-in page; after approval KindleFlow verifies the account with plex.tv and admits it only if its numeric account ID equals `PLEX_OWNER_ACCOUNT_ID`. Any other Plex account gets a 403 page. The flow works from an installed iOS PWA: Plex opens in Safari and the app finishes sign-in when you return.
 
-- `X-Auth-Request-Email` (required) — user identity.
-- `X-Auth-Request-Name` (optional) — preferred display name from `pwa-auth-bridge`.
-- `X-Auth-Request-User` (optional) — fallback display name / username.
-- `X-Auth-Request-Groups` (optional) — accepted from bridge/proxy deployments but not currently used for app authorization.
-- `X-Auth-Request-Proxy-Secret` (required only if `AUTH_TRUSTED_PROXY_SECRET` is set).
+On the owner's first sign-in, the Plex ID is linked to the existing user whose email matches the Plex account email, or else to `PLEX_OWNER_EMAIL`. KindleFlow never creates a new account for the owner when users already exist. Later sign-ins match by Plex ID.
 
-Unknown emails are JIT-provisioned as new accounts. CLI / MCP usage continues to work via `Authorization: Bearer kf_pat_*` tokens minted in the web UI.
+Sessions use an HttpOnly, SameSite=Lax `kf_session` cookie backed by server-side rows, with a sliding `SESSION_TTL_DAYS` lifetime. Use **Sign out** in the account card to end a session. `X-Auth-Request-*` headers are ignored, so no auth proxy is needed. CLI / MCP usage continues to work via `Authorization: Bearer kf_pat_*` tokens minted in the web UI, and OPDS uses its own URL tokens.
 
-**Spoofing risk:** anyone who can hit the container directly can spoof identity by sending the email header. Always keep KindleFlow on a private Docker network reachable only through the trusted proxy. As an extra layer, set `AUTH_TRUSTED_PROXY_SECRET` and configure the proxy to inject the matching secret header.
+The included Docker Compose file attaches the app to `proxy-net` and `kindleflow-net` and binds the direct host port to `127.0.0.1` only. The NAS Caddy reverse-proxies `kindleflow.tjegbejimba.com` straight to the app; keep `.env`, `data/`, and `tailscale/state/` intact when updating compose.
 
-When routing through `pwa-auth-bridge`, Caddy must route `/__auth/*` to the bridge and only reverse-proxy authenticated app traffic to KindleFlow. KindleFlow intentionally does not serve the SPA fallback for `/__auth/*`, so bridge login/logout/switch-user endpoints are not claimed by the app if a proxy route is missing or misordered.
-
-The included Docker Compose file is wired for the NAS SSO/Caddy setup: it attaches the app to `proxy-net` and `kindleflow-net`, publishes Caddy labels for `kindleflow.tjegbejimba.com`, imports the shared Tinyauth forward-auth snippet, and binds the direct host port to `127.0.0.1` only. The current NAS Caddy container reaches the app over `kindleflow-net`; keep `.env`, `data/`, and `tailscale/state/` intact when updating compose.
-
-For local development without a proxy, set `AUTH_DEV_BYPASS=true` and `NODE_ENV=development`. Every request will then be treated as `AUTH_DEV_EMAIL`.
+For local development, set `AUTH_DEV_BYPASS=true` and `NODE_ENV=development`. Every request will then be treated as `AUTH_DEV_EMAIL`.
 
 For most users, paid Substack posts should be saved with the browser extension because the server cannot see a user's Substack browser login. As an admin-only fallback, set `SUBSTACK_COOKIE` to the browser cookie value from a logged-in Substack session, without the `Cookie:` prefix. KindleFlow sends it only to `substack.com`, `*.substack.com`, and hosts listed in `SUBSTACK_COOKIE_HOSTS` to avoid leaking it to unrelated article sites.
 

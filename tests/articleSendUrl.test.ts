@@ -30,6 +30,9 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     appBaseUrl: "http://localhost",
     authDevBypass: false,
     authDevEmail: "dev@local",
+    plexClientIdentifier: "kindleflow-test",
+    cookieSecure: false,
+    sessionTtlDays: 180,
     smtp: SMTP,
     ...overrides
   };

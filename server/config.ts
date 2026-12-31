@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseAdditionalCookieHosts, type SubstackAuthConfig } from "./substackAuth.js";
 
@@ -9,7 +10,11 @@ export interface AppConfig {
   appBaseUrl: string;
   authDevBypass: boolean;
   authDevEmail: string;
-  trustedProxySecret?: string;
+  plexOwnerAccountId?: number;
+  plexOwnerEmail?: string;
+  plexClientIdentifier: string;
+  cookieSecure: boolean;
+  sessionTtlDays: number;
   substackAuth?: SubstackAuthConfig;
   smtp?: SmtpConfig;
 }
@@ -40,17 +45,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("AUTH_DEV_EMAIL must be a valid email when AUTH_DEV_BYPASS=true.");
   }
 
-  const trustedProxySecret = env.AUTH_TRUSTED_PROXY_SECRET?.trim() || undefined;
+  const appBaseUrl = (env.APP_BASE_URL ?? `http://localhost:${env.PORT ?? 3000}`).replace(/\/$/, "");
 
   return {
     host: env.HOST ?? "0.0.0.0",
     port: Number(env.PORT ?? 3000),
     dataDir: path.resolve(env.DATA_DIR ?? "data"),
     dbPath: path.resolve(env.DB_PATH ?? path.join(env.DATA_DIR ?? "data", "kindleflow.sqlite")),
-    appBaseUrl: (env.APP_BASE_URL ?? `http://localhost:${env.PORT ?? 3000}`).replace(/\/$/, ""),
+    appBaseUrl,
     authDevBypass,
     authDevEmail,
-    trustedProxySecret,
+    plexOwnerAccountId: parsePlexAccountId(env.PLEX_OWNER_ACCOUNT_ID),
+    plexOwnerEmail: parseOptionalEmail(env.PLEX_OWNER_EMAIL, "PLEX_OWNER_EMAIL"),
+    plexClientIdentifier:
+      env.PLEX_CLIENT_IDENTIFIER?.trim() ||
+      `kindleflow-${createHash("sha256").update(appBaseUrl).digest("hex").slice(0, 24)}`,
+    cookieSecure: parseCookieSecure(env.COOKIE_SECURE, appBaseUrl),
+    sessionTtlDays: parsePositiveInteger(env.SESSION_TTL_DAYS, 180),
     substackAuth: loadSubstackAuthConfig(env),
     smtp
   };
@@ -93,4 +104,35 @@ function loadSubstackAuthConfig(env: NodeJS.ProcessEnv): SubstackAuthConfig | un
     cookie,
     additionalCookieHosts: parseAdditionalCookieHosts(env.SUBSTACK_COOKIE_HOSTS)
   };
+}
+
+function parsePlexAccountId(value: string | undefined): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  if (!/^[1-9]\d*$/.test(trimmed) || !Number.isSafeInteger(parsed)) {
+    throw new Error("PLEX_OWNER_ACCOUNT_ID must be the numeric plex.tv account ID of the Plex server owner.");
+  }
+  return parsed;
+}
+
+function parseOptionalEmail(value: string | undefined, name: string): string | undefined {
+  const trimmed = value?.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    throw new Error(`${name} must be a valid email address.`);
+  }
+  return trimmed;
+}
+
+function parseCookieSecure(value: string | undefined, appBaseUrl: string): boolean {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return appBaseUrl.startsWith("https://");
+}
+
+function parsePositiveInteger(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }

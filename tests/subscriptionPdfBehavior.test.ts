@@ -152,6 +152,9 @@ async function setupHarness(): Promise<Harness> {
     appBaseUrl: "http://localhost",
     authDevBypass: false,
     authDevEmail: "dev@local",
+    plexClientIdentifier: "kindleflow-test",
+    cookieSecure: false,
+    sessionTtlDays: 180,
     smtp: {
       host: "smtp.example.com",
       port: 587,

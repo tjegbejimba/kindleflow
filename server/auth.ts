@@ -1,32 +1,76 @@
-import type { FastifyRequest } from "fastify";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { API_TOKEN_PREFIX, type AuthStore, type UserProfile } from "./authStore.js";
+
+export const SESSION_COOKIE = "kf_session";
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface AuthHelpers {
   getCurrentUser(request: FastifyRequest): UserProfile | null;
   requireUser(request: FastifyRequest): UserProfile;
   /**
-   * Browser-only auth: header in production, dev-bypass user locally.
+   * Browser-only auth: the signed-in Plex session in production, dev-bypass user locally.
    * Never accepts a bearer PAT (used to gate /api/tokens endpoints).
    */
   requireBrowserUser(request: FastifyRequest): UserProfile;
+  getSessionUser(request: FastifyRequest): UserProfile | null;
+  startSession(reply: FastifyReply, userId: string): void;
+  /** Slides a valid session's expiry forward and re-issues its cookie. */
+  refreshSession(request: FastifyRequest, reply: FastifyReply): void;
+  endSession(request: FastifyRequest, reply: FastifyReply): void;
 }
 
-export interface HeaderTrustOptions {
-  emailHeader?: string;
-  displayNameHeader?: string;
-  nameHeader?: string;
-  proxySecretHeader?: string;
-  trustedProxySecret?: string;
+export interface AuthOptions {
+  /** Numeric plex.tv account ID of the Plex server owner. Unset means no browser session is valid. */
+  ownerPlexAccountId?: number;
+  session?: {
+    secure: boolean;
+    ttlDays: number;
+  };
   devBypass?: {
     active: boolean;
     email: string;
   };
 }
 
-const DEFAULT_EMAIL_HEADER = "x-auth-request-email";
-const DEFAULT_DISPLAY_NAME_HEADER = "x-auth-request-user";
-const DEFAULT_NAME_HEADER = "x-auth-request-name";
-const DEFAULT_PROXY_SECRET_HEADER = "x-auth-request-proxy-secret";
+export interface CookieOptions {
+  secure: boolean;
+  maxAgeSeconds: number;
+}
+
+export function readCookie(request: FastifyRequest, name: string): string | undefined {
+  const header = request.headers.cookie;
+  if (typeof header !== "string") return undefined;
+  for (const part of header.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator === -1) continue;
+    if (part.slice(0, separator).trim() !== name) continue;
+    const value = part.slice(separator + 1).trim();
+    try {
+      return decodeURIComponent(value) || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function serializeCookie(name: string, value: string, options: CookieOptions): string {
+  const attributes = [
+    `${name}=${encodeURIComponent(value)}`,
+    "Path=/",
+    `Max-Age=${options.maxAgeSeconds}`,
+    "HttpOnly",
+    "SameSite=Lax"
+  ];
+  if (options.secure) attributes.push("Secure");
+  return attributes.join("; ");
+}
+
+export function appendSetCookie(reply: FastifyReply, cookie: string): void {
+  const existing = reply.getHeader("set-cookie");
+  const cookies = existing === undefined ? [] : Array.isArray(existing) ? existing.map(String) : [String(existing)];
+  reply.header("set-cookie", [...cookies, cookie]);
+}
 
 function extractBearerToken(authorization: unknown): string | null {
   if (typeof authorization !== "string") return null;
@@ -36,43 +80,13 @@ function extractBearerToken(authorization: unknown): string | null {
   return token.startsWith(API_TOKEN_PREFIX) ? token : null;
 }
 
-function headerValue(request: FastifyRequest, name: string): string | null {
-  const raw = request.headers[name.toLowerCase()];
-  if (Array.isArray(raw)) {
-    return null; // duplicate headers — reject
-  }
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  return trimmed || null;
-}
+export function createAuthHelpers(store: AuthStore, options: AuthOptions = {}): AuthHelpers {
+  const { ownerPlexAccountId, devBypass } = options;
+  const sessionSecure = options.session?.secure ?? true;
+  const sessionTtlMs = (options.session?.ttlDays ?? 180) * DAY_MS;
 
-export function createAuthHelpers(store: AuthStore, options: HeaderTrustOptions = {}): AuthHelpers {
-  const emailHeader = (options.emailHeader ?? DEFAULT_EMAIL_HEADER).toLowerCase();
-  const displayNameHeader = (options.displayNameHeader ?? DEFAULT_DISPLAY_NAME_HEADER).toLowerCase();
-  const nameHeader = (options.nameHeader ?? DEFAULT_NAME_HEADER).toLowerCase();
-  const proxySecretHeader = (options.proxySecretHeader ?? DEFAULT_PROXY_SECRET_HEADER).toLowerCase();
-  const trustedProxySecret = options.trustedProxySecret;
-  const devBypass = options.devBypass;
-
-  function resolveHeaderUser(request: FastifyRequest): UserProfile | null {
-    const email = headerValue(request, emailHeader);
-    if (!email) return null;
-
-    if (trustedProxySecret) {
-      const presented = headerValue(request, proxySecretHeader);
-      if (presented !== trustedProxySecret) {
-        return null;
-      }
-    }
-
-    const displayName = headerValue(request, nameHeader) ?? headerValue(request, displayNameHeader);
-    try {
-      const user = store.getOrCreateUserByEmail(email, displayName);
-      return displayName && user.displayName !== displayName ? store.updateTrustedDisplayName(user.id, displayName) : user;
-    } catch {
-      // Malformed email or other validation error — treat as unauthenticated.
-      return null;
-    }
+  function getSessionUser(request: FastifyRequest): UserProfile | null {
+    return store.getUserBySession(readCookie(request, SESSION_COOKIE), ownerPlexAccountId);
   }
 
   function resolveDevBypassUser(): UserProfile | null {
@@ -99,7 +113,7 @@ export function createAuthHelpers(store: AuthStore, options: HeaderTrustOptions 
   }
 
   function getCurrentUser(request: FastifyRequest): UserProfile | null {
-    return resolveBearerUser(request) ?? resolveHeaderUser(request) ?? resolveDevBypassUser();
+    return resolveBearerUser(request) ?? getSessionUser(request) ?? resolveDevBypassUser();
   }
 
   function requireUser(request: FastifyRequest): UserProfile {
@@ -113,7 +127,7 @@ export function createAuthHelpers(store: AuthStore, options: HeaderTrustOptions 
   }
 
   function requireBrowserUser(request: FastifyRequest): UserProfile {
-    const user = resolveHeaderUser(request) ?? resolveDevBypassUser();
+    const user = getSessionUser(request) ?? resolveDevBypassUser();
     if (!user) {
       const error = new Error("This endpoint requires a browser session.");
       Object.assign(error, { statusCode: 401 });
@@ -122,5 +136,33 @@ export function createAuthHelpers(store: AuthStore, options: HeaderTrustOptions 
     return user;
   }
 
-  return { getCurrentUser, requireUser, requireBrowserUser };
+  function setSessionCookie(reply: FastifyReply, token: string): void {
+    appendSetCookie(reply, serializeCookie(SESSION_COOKIE, token, { secure: sessionSecure, maxAgeSeconds: sessionTtlMs / 1000 }));
+  }
+
+  function startSession(reply: FastifyReply, userId: string): void {
+    setSessionCookie(reply, store.createSession(userId, sessionTtlMs));
+  }
+
+  function refreshSession(request: FastifyRequest, reply: FastifyReply): void {
+    const token = readCookie(request, SESSION_COOKIE);
+    if (!token || !store.getUserBySession(token, ownerPlexAccountId)) return;
+    store.refreshSession(token, sessionTtlMs);
+    setSessionCookie(reply, token);
+  }
+
+  function endSession(request: FastifyRequest, reply: FastifyReply): void {
+    store.destroySession(readCookie(request, SESSION_COOKIE));
+    appendSetCookie(reply, serializeCookie(SESSION_COOKIE, "", { secure: sessionSecure, maxAgeSeconds: 0 }));
+  }
+
+  return {
+    getCurrentUser,
+    requireUser,
+    requireBrowserUser,
+    getSessionUser,
+    startSession,
+    refreshSession,
+    endSession
+  };
 }

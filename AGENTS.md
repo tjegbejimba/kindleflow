@@ -5,30 +5,33 @@ involving the NAS or production data.
 
 ## Auth
 
-KindleFlow uses **header-trust authentication only**. There is no login UI,
-no email-code flow, no cookie sessions.
+KindleFlow signs browsers in with **native Plex sign-in, owner only**. It
+uses the plex.tv PIN flow (`/login` → app.plex.tv → `/auth/plex/callback`),
+which also works from an installed iOS PWA.
 
-- The app trusts `X-Auth-Request-Email` and display name headers from an
-  upstream reverse proxy (Tinyauth / Caddy / Cloudflare Access /
-  `pwa-auth-bridge`). `X-Auth-Request-Name` is preferred when present, with
-  `X-Auth-Request-User` as fallback.
-- Unknown emails are JIT-provisioned as new users.
+- Only the Plex account whose verified numeric ID equals
+  `PLEX_OWNER_ACCOUNT_ID` is admitted. Everyone else gets a 403 page and no
+  session. Managed/guest Plex profiles are rejected.
+- Fail closed: with `PLEX_OWNER_ACCOUNT_ID` unset, sign-in returns 503 and no
+  browser session validates (PATs and OPDS keep working). A malformed
+  `PLEX_OWNER_ACCOUNT_ID` or `PLEX_OWNER_EMAIL` refuses to start.
+- Account linking: the first owner sign-in binds the Plex ID to the existing
+  user whose email matches the verified Plex email, else to the user named by
+  `PLEX_OWNER_EMAIL`. A new user is created only when the database has no
+  users. The binding is stored in `users.plex_account_id`; later sign-ins
+  match by Plex ID, not email.
+- Sessions: `kf_session` cookie (HttpOnly, SameSite=Lax, `Secure` unless
+  `COOKIE_SECURE=false`; defaults to `true` for an https `APP_BASE_URL`) backed
+  by hashed rows in `sessions`, sliding TTL `SESSION_TTL_DAYS` (default 180).
+  A session only validates while its user is bound to the configured owner ID.
+  `POST /api/auth/logout` signs out.
+- `X-Auth-Request-*` headers are **ignored**. Header-trust auth and
+  `pwa-auth-bridge` are retired; Caddy proxies straight to the app.
 - `Authorization: Bearer kf_pat_*` PATs still work end-to-end for CLI and
-  MCP. They're issued from the web UI (Settings → API tokens) once the user
-  is logged in via the proxy.
-- OPDS uses URL path tokens (`/opds/:token/...`) — bypasses header auth.
-- `/__auth/*` belongs to `pwa-auth-bridge`; the app must not serve the SPA
-  fallback for those paths.
-
-**The container MUST only be reachable through the trusted proxy.** Anyone
-who can hit the container directly can spoof identity by setting the email
-header. Two layers of defense:
-
-1. Network: don't expose host ports once Caddy/Tinyauth is in front; keep
-   the app on a private Docker network reachable only from the proxy.
-2. Optional shared secret: set `AUTH_TRUSTED_PROXY_SECRET` and configure the
-   proxy to inject a matching `X-Auth-Request-Proxy-Secret` header. The app
-   then refuses header-auth requests without it.
+  MCP. They're issued from the web UI (Settings → API tokens) once signed in.
+- OPDS uses URL path tokens (`/opds/:token/...`).
+- Public without auth: `/login`, `/auth/plex/*`, `/assets/*`, `/logo.svg`,
+  `/manifest.webmanifest`, `/sw.js`, and the SPA shell.
 
 For local dev, set `AUTH_DEV_BYPASS=true` and `NODE_ENV=development`. The
 app then treats every unauthenticated request as `AUTH_DEV_EMAIL`
@@ -64,7 +67,7 @@ state in `tailscale/state/`; it does not need `TS_AUTHKEY` set for restarts.
 The NAS runtime directory contains **untracked-but-critical** files that are
 *not* in git:
 
-- `.env` — SMTP credentials, `AUTH_TRUSTED_PROXY_SECRET`, `SUBSTACK_COOKIE`,
+- `.env` — SMTP credentials, `PLEX_OWNER_ACCOUNT_ID`, `SUBSTACK_COOKIE`,
   `APP_BASE_URL`, `PORT=3060`, etc. **There is no backup.** If this file is
   deleted, Kindle delivery stops working until the user re-pastes the secrets
   by hand.
@@ -115,9 +118,9 @@ the existing NAS server.
 - Auth: bearer tokens minted in the web UI (Settings → API tokens). Stored
   as SHA-256 hashes in the `api_tokens` SQLite table; plaintext is shown
   once on creation only.
-- Browser carve-out: `/api/tokens*` endpoints accept the browser's
-  header-auth user only, not bearer tokens. Every other endpoint accepts
-  both header-auth and bearer.
+- Browser carve-out: `/api/tokens*` endpoints accept the signed-in browser
+  session user only, not bearer tokens. Every other endpoint accepts both
+  session and bearer auth.
 - Server orchestration endpoint `POST /api/articles/send-url` is the single
   call CLI/MCP make for `send` / `send_article`; it runs
   fetch → generate → (send | skip) honouring `sendMode: "auto" | "force" |
