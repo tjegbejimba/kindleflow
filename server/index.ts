@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { registerApiTokenRoutes } from "./apiTokenRoutes.js";
 import { registerSendUrlRoute } from "./articleSendUrl.js";
 import { createAuthHelpers } from "./auth.js";
+import { createPlexOAuthClient } from "./plexOAuth.js";
+import { registerPlexAuthRoutes } from "./plexAuthRoutes.js";
 import { AuthStore, type KindleDelivery, type KindleDevice, type LibraryItem, type UserProfile } from "./authStore.js";
 import { importRenderedArticle } from "./articleImport.js";
 import { fetchAndExtractArticle } from "./articleFetcher.js";
@@ -31,16 +33,18 @@ const clientDist = path.join(projectRoot, "client", "dist");
 const MAX_IMPORTED_HTML_BYTES = 5 * 1024 * 1024;
 const devBypassActive = isAuthDevBypassActive(config);
 const auth = createAuthHelpers(store, {
-  trustedProxySecret: config.trustedProxySecret,
+  ownerPlexAccountId: config.plexOwnerAccountId,
+  session: { secure: config.cookieSecure, ttlDays: config.sessionTtlDays },
   devBypass: devBypassActive ? { active: true, email: config.authDevEmail } : undefined
 });
 
-if (process.env.NODE_ENV === "production" && !config.trustedProxySecret) {
-  app.log.warn(
-    "AUTH_TRUSTED_PROXY_SECRET is not set. KindleFlow trusts X-Auth-Request-* headers " +
-      "from any client that can reach it. Ensure this container is only reachable through " +
-      "your trusted reverse proxy (Tinyauth/Caddy on a private Docker network)."
+if (config.plexOwnerAccountId === undefined) {
+  app.log.error(
+    "PLEX_OWNER_ACCOUNT_ID is not set. Browser sign-in is disabled; only API tokens and OPDS links work until it is configured."
   );
+}
+if (process.env.AUTH_TRUSTED_PROXY_SECRET) {
+  app.log.warn("AUTH_TRUSTED_PROXY_SECRET is set but no longer used; KindleFlow ignores X-Auth-Request-* headers.");
 }
 if (devBypassActive) {
   app.log.warn(
@@ -52,6 +56,15 @@ if (devBypassActive) {
 await mkdir(config.dataDir, { recursive: true });
 
 await registerFileDownloadRoute(app, config.dataDir, store, auth);
+registerPlexAuthRoutes(app, {
+  store,
+  auth,
+  plex: createPlexOAuthClient({ clientIdentifier: config.plexClientIdentifier }),
+  ownerPlexAccountId: config.plexOwnerAccountId,
+  ownerEmail: config.plexOwnerEmail,
+  appBaseUrl: config.appBaseUrl,
+  cookieSecure: config.cookieSecure
+});
 
 try {
   await registerClientStaticRoutes(app, clientDist);
@@ -65,13 +78,15 @@ try {
 app.get("/api/config", async () => ({
   emailDeliveryEnabled: isEmailDeliveryEnabled(config),
   authRequired: true,
-  authMode: "header-trust" as const,
+  authMode: "plex" as const,
   authDevBypassActive: devBypassActive,
   kindleApprovedSender: config.smtp?.from,
   kindleSettingsUrl: "https://www.amazon.com/hz/mycd/myx#/home/settings/payment"
 }));
 
-app.get("/api/me", async (request) => {
+app.get("/api/me", async (request, reply) => {
+  reply.header("cache-control", "no-store");
+  auth.refreshSession(request, reply);
   return { user: auth.getCurrentUser(request) };
 });
 

@@ -35,14 +35,15 @@ services:
       DATA_DIR: /app/data
       DB_PATH: /app/data/kindleflow.sqlite
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
-      # Auth: header-trust only. The container must sit behind a reverse proxy
-      # that injects X-Auth-Request-Email. Remove the host port binding above
-      # once Caddy / Tinyauth is in front, so the only way to reach KindleFlow
-      # is through the trusted proxy.
+      # Auth: native Plex sign-in, admitted only for PLEX_OWNER_ACCOUNT_ID.
       NODE_ENV: ${NODE_ENV:-production}
       AUTH_DEV_BYPASS: ${AUTH_DEV_BYPASS:-false}
       AUTH_DEV_EMAIL: ${AUTH_DEV_EMAIL:-dev@kindleflow.local}
-      AUTH_TRUSTED_PROXY_SECRET: ${AUTH_TRUSTED_PROXY_SECRET:-}
+      PLEX_OWNER_ACCOUNT_ID: ${PLEX_OWNER_ACCOUNT_ID:-}
+      PLEX_OWNER_EMAIL: ${PLEX_OWNER_EMAIL:-}
+      PLEX_CLIENT_IDENTIFIER: ${PLEX_CLIENT_IDENTIFIER:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+      SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-180}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_SECURE: ${SMTP_SECURE:-false}
@@ -58,15 +59,6 @@ services:
       - kindleflow-net
     labels:
       com.centurylinklabs.watchtower.enable: "true"
-      caddy: kindleflow.tjegbejimba.com
-      caddy.tls: /etc/caddy/origin.pem /etc/caddy/origin.key
-      caddy.@public_assets.path: "/assets/* /logo.svg /manifest.webmanifest /sw.js"
-      caddy.handle: "@public_assets"
-      caddy.handle.reverse_proxy: "{{upstreams 3000}}"
-      caddy.handle_1: "*"
-      caddy.handle_1.import: "tinyauth_forwarder *"
-      caddy.handle_1.reverse_proxy: "{{upstreams 3000}}"
-      caddy.handle_1.reverse_proxy.header_up: "X-Auth-Request-Proxy-Secret ${AUTH_TRUSTED_PROXY_SECRET:-}"
 
 networks:
   proxy-net:

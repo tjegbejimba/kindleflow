@@ -14,6 +14,11 @@ beforeEach(async () => {
   clientDist = path.join(tempDir, "client-dist");
   await mkdir(clientDist, { recursive: true });
   await writeFile(path.join(clientDist, "index.html"), "<!doctype html><title>KindleFlow</title>");
+  await mkdir(path.join(clientDist, "assets"), { recursive: true });
+  await writeFile(path.join(clientDist, "assets", "app.js"), "console.log('kf');");
+  for (const file of ["logo.svg", "manifest.webmanifest", "sw.js"]) {
+    await writeFile(path.join(clientDist, file), file);
+  }
   app = Fastify();
   await registerClientStaticRoutes(app, clientDist);
   await app.ready();
@@ -32,11 +37,10 @@ describe("client static routes", () => {
     expect(res.body).toContain("KindleFlow");
   });
 
-  it("does not serve the SPA fallback for auth bridge routes", async () => {
-    const res = await app.inject({ method: "GET", url: "/__auth/login?next=%2F" });
-    expect(res.statusCode).toBe(404);
-    expect(res.headers["cache-control"]).toBe("no-store");
-    expect(res.headers["content-type"]).toContain("application/json");
-    expect(res.json()).toEqual({ message: "Authentication bridge route is handled by the reverse proxy." });
+  it("serves public assets without authentication", async () => {
+    for (const url of ["/assets/app.js", "/logo.svg", "/manifest.webmanifest", "/sw.js"]) {
+      const res = await app.inject({ method: "GET", url });
+      expect(res.statusCode, url).toBe(200);
+    }
   });
 });
